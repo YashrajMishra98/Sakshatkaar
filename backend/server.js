@@ -1,135 +1,149 @@
-const Groq = require("groq-sdk");
+require('dotenv').config();
 
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
-const MODEL_NAME = process.env.GROQ_MODEL_NAME || "llama-3.3-70b-versatile";
+const bcrypt = require('bcryptjs');
+const cors = require('cors');
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
+const User = require('./models/User');
+const Session = require('./models/Session');
+const { authenticateToken } = require('./middlewares/authMiddleware');
+const {
+    evaluateFullSession,
+    generateDynamicPrompt,
+    processInterviewTurn,
+} = require('./utils/aiEngine');
 
-const withRetry = async (fn, retries = 3, delay = 1500) => {
-    try {
-        return await fn();
-    } catch (error) {
-        if (retries === 0 || (!error.message.includes('503') && !error.message.includes('429'))) throw error;
-        console.warn(`Upstream Groq API saturated. Re-initiating payload in ${delay}ms...`);
-        await new Promise(res => setTimeout(res, delay));
-        return withRetry(fn, retries - 1, delay * 2);
+const app = express();
+const PORT = process.env.PORT || 8000;
+
+app.use(cors({ origin: '*' }));
+app.use(express.json());
+
+const createToken = (userId) => {
+    if (!process.env.ACCESS_TOKEN_SECRET) {
+        throw new Error('ACCESS_TOKEN_SECRET is missing from environment variables.');
     }
+    return jwt.sign({ id: userId }, process.env.ACCESS_TOKEN_SECRET, { expiresIn: '2d' });
 };
 
-const executeInference = async (question, answer) => {
-    return withRetry(async () => {
-        const systemPrompt = `
-            Role: Technical Assessor.
-            Task: Evaluate the candidate's answer to the question.
-            Question: "${question}"
-            Answer: "${answer}"
-            
-            Output Directive: You must return ONLY a valid JSON object. Use these exact keys with integer values (0-100) and a string for feedback. Do not include markdown blocks.
-            {
-                "keywordDensity": <int>,
-                "logicalStructure": <int>,
-                "confidenceMarker": <int>,
-                "feedback": "<string>"
-            }
-        `;
+app.get('/health', (_req, res) => res.json({ ok: true }));
 
-        const completion = await groq.chat.completions.create({
-            messages: [{ role: "user", content: systemPrompt }],
-            model: MODEL_NAME,
-            temperature: 0.1,
-            response_format: { type: "json_object" } 
-        });
-
-        return JSON.parse(completion.choices[0].message.content);
-    });
-};
-
-const generateDynamicPrompt = async (topic, difficulty) => {
-    return withRetry(async () => {
-        const systemPrompt = `
-            Role: Senior Technical Engineering Manager.
-            Task: Generate a single, highly specific ${difficulty}-level interview question regarding the ${topic} stack/technology. 
-            Constraint: Return ONLY the exact string of the question. Do not include markdown, JSON formats, preambles, or conversational filler.
-        `;
-
-        const completion = await groq.chat.completions.create({
-            messages: [{ role: "user", content: systemPrompt }],
-            model: MODEL_NAME,
-            temperature: 0.7 
-            // DELIBERATELY OMITTING response_format HERE
-        });
-
-        return completion.choices[0].message.content.trim();
-    });
-};
-
-const processInterviewTurn = async (topic, difficulty, duration, conversationHistory, isFinalTurn) => {
-    return withRetry(async () => {
-        let systemPrompt = `
-            Role: Senior Technical Engineering Manager conducting a ${duration}-minute interview on ${topic} at a ${difficulty} level.
-            
-            Directive: 
-            Analyze the candidate's last response. 
-            If the response is weak, ask a probing follow-up question.
-            If the response is sufficient, transition smoothly to a new, related technical question.
-            Keep your response conversational, professional, and strictly under 3 sentences. Do not break character. Do not provide the "correct" answer.
-        `;
-
-        if (isFinalTurn) {
-            systemPrompt = `
-                Role: Senior Technical Engineering Manager.
-                
-                Directive: The ${duration}-minute time allocation has expired. Conclude the interview professionally in 1 or 2 sentences. Do not ask any further questions.
-            `;
+app.post('/create-account', async (req, res) => {
+    const { fullName, email, password } = req.body;
+    if (!fullName || !email || !password) {
+        return res.status(400).json({ error: true, message: 'All fields are required.' });
+    }
+    try {
+        if (await User.findOne({ email })) {
+            return res.status(400).json({ error: true, message: 'Email already exists.' });
         }
-
-        const messages = [
-            { role: "user", content: systemPrompt },
-            ...conversationHistory.map(msg => ({
-                role: msg.role === 'interviewer' ? 'assistant' : 'user',
-                content: msg.content
-            }))
-        ];
-
-        const completion = await groq.chat.completions.create({
-            messages: messages,
-            model: MODEL_NAME,
-            temperature: 0.6 
-            // DELIBERATELY OMITTING response_format HERE
+        const user = await User.create({ fullName, email, password: await bcrypt.hash(password, 10) });
+        return res.status(201).json({
+            error: false,
+            user: { fullName: user.fullName, email: user.email },
+            accessToken: createToken(user._id),
         });
+    } catch (error) {
+        console.error('Account creation failed:', error);
+        return res.status(500).json({ error: true, message: 'Unable to create account.' });
+    }
+});
 
-        return completion.choices[0].message.content.trim();
-    });
-};
-
-const evaluateFullSession = async (topic, difficulty, conversationHistory) => {
-    return withRetry(async () => {
-        const formattedHistory = conversationHistory.map(msg => `${msg.role.toUpperCase()}: ${msg.content}`).join('\n');
-        
-        const systemPrompt = `
-            Role: Technical Assessor.
-            Task: Evaluate the candidate's performance across this entire ${difficulty}-level interview concerning ${topic}.
-            
-            Output Directive: You must return ONLY a valid JSON object. Use these exact keys with integer values (0-100) and a string for feedback. Do not include markdown blocks or preambles.
-            {
-                "hireabilityIndex": <int>,
-                "keywordDensity": <int>,
-                "logicalStructure": <int>,
-                "confidenceMarker": <int>,
-                "feedback": "<string>"
-            }
-        `;
-
-        const completion = await groq.chat.completions.create({
-            messages: [
-                { role: "user", content: systemPrompt },
-                { role: "user", content: `Here is the interview transcript to evaluate:\n\n${formattedHistory}` }
-            ],
-            model: MODEL_NAME,
-            temperature: 0.1,
-            response_format: { type: "json_object" }
+app.post('/login', async (req, res) => {
+    const { email, password } = req.body;
+    if (!email || !password) {
+        return res.status(400).json({ error: true, message: 'Email and password are required.' });
+    }
+    try {
+        const user = await User.findOne({ email });
+        if (!user || !(await bcrypt.compare(password, user.password))) {
+            return res.status(400).json({ error: true, message: 'Invalid email or password.' });
+        }
+        return res.json({
+            error: false,
+            user: { fullName: user.fullName, email: user.email },
+            accessToken: createToken(user._id),
         });
+    } catch (error) {
+        console.error('Login failed:', error);
+        return res.status(500).json({ error: true, message: 'Unable to sign in.' });
+    }
+});
 
-        return JSON.parse(completion.choices[0].message.content);
-    });
-};
+app.get('/get-user', authenticateToken, async (req, res) => {
+    try {
+        const user = await User.findById(req.user.id);
+        if (!user) return res.status(404).json({ error: true, message: 'User not found.' });
+        return res.json({ error: false, user: { fullName: user.fullName, email: user.email } });
+    } catch (error) {
+        console.error('User lookup failed:', error);
+        return res.status(500).json({ error: true, message: 'Unable to retrieve user.' });
+    }
+});
 
-module.exports = { executeInference, generateDynamicPrompt, processInterviewTurn, evaluateFullSession };
+app.get('/sessions', authenticateToken, async (req, res) => {
+    try {
+        const sessions = await Session.find({ candidateId: req.user.id }).sort({ timestamp: -1 });
+        return res.json({ error: false, data: sessions });
+    } catch (error) {
+        console.error('Session retrieval failed:', error);
+        return res.status(500).json({ error: true, message: 'Unable to retrieve sessions.' });
+    }
+});
+
+app.post('/generate-question', authenticateToken, async (req, res) => {
+    const { topic, difficulty } = req.body;
+    if (!topic || !difficulty) return res.status(400).json({ error: true, message: 'Topic and difficulty are required.' });
+    try {
+        return res.json({ error: false, question: await generateDynamicPrompt(topic, difficulty) });
+    } catch (error) {
+        console.error('Question generation failed:', error);
+        return res.status(502).json({ error: true, message: 'Unable to generate an interview question.' });
+    }
+});
+
+app.post('/interview-turn', authenticateToken, async (req, res) => {
+    const { topic, difficulty, duration, conversationHistory, isFinalTurn } = req.body;
+    if (!Array.isArray(conversationHistory)) {
+        return res.status(400).json({ error: true, message: 'conversationHistory must be an array.' });
+    }
+    try {
+        const response = await processInterviewTurn(topic, difficulty, duration, conversationHistory, isFinalTurn);
+        return res.json({ error: false, response });
+    } catch (error) {
+        console.error('Interview turn failed:', error);
+        return res.status(502).json({ error: true, message: 'Unable to process interview response.' });
+    }
+});
+
+app.post('/submit-session', authenticateToken, async (req, res) => {
+    const { topic, difficulty, duration, conversationHistory } = req.body;
+    if (!Array.isArray(conversationHistory) || conversationHistory.length === 0) {
+        return res.status(400).json({ error: true, message: 'A non-empty transcript is required.' });
+    }
+    try {
+        const evaluation = await evaluateFullSession(topic, difficulty, conversationHistory);
+        const session = await Session.create({
+            candidateId: req.user.id,
+            questionPrompt: `${topic} (${difficulty} - ${duration} Min Session)`,
+            candidateResponse: 'Multi-turn dialogue transcript archived.',
+            aiEvaluation: evaluation,
+            timestamp: new Date(),
+        });
+        return res.status(201).json({ error: false, data: session });
+    } catch (error) {
+        console.error('Session submission failed:', error);
+        return res.status(502).json({ error: true, message: 'Unable to evaluate and save the session.' });
+    }
+});
+
+if (!process.env.MONGODB_URI) {
+    console.error('MONGODB_URI is missing from environment variables.');
+} else {
+    mongoose.connect(process.env.MONGODB_URI)
+        .then(() => console.log('MongoDB connected.'))
+        .catch((error) => console.error('MongoDB connection failed:', error.message));
+}
+
+app.listen(PORT, () => console.log(`Server running on port ${PORT}`));

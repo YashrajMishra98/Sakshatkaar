@@ -1,6 +1,15 @@
 const Groq = require("groq-sdk");
 
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+let groq;
+const MODEL_NAME = process.env.GROQ_MODEL_NAME || "llama-3.3-70b-versatile";
+
+const getGroqClient = () => {
+    if (!process.env.GROQ_API_KEY) {
+        throw new Error('GROQ_API_KEY is missing from environment variables.');
+    }
+    if (!groq) groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+    return groq;
+};
 
 const withRetry = async (fn, retries = 3, delay = 1500) => {
     try {
@@ -30,9 +39,9 @@ const executeInference = async (question, answer) => {
             }
         `;
 
-        const completion = await groq.chat.completions.create({
+        const completion = await getGroqClient().chat.completions.create({
             messages: [{ role: "user", content: systemPrompt }],
-            model: "llama-3.3-70b-versatile",
+            model: MODEL_NAME,
             temperature: 0.1,
             response_format: { type: "json_object" } 
         });
@@ -49,9 +58,9 @@ const generateDynamicPrompt = async (topic, difficulty) => {
             Constraint: Return ONLY the exact string of the question. Do not include markdown, JSON formats, preambles, or conversational filler.
         `;
 
-        const completion = await groq.chat.completions.create({
+        const completion = await getGroqClient().chat.completions.create({
             messages: [{ role: "user", content: systemPrompt }],
-            model: "llama-3.3-70b-versatile",
+            model: MODEL_NAME,
             temperature: 0.7 
             // DELIBERATELY OMITTING response_format HERE
         });
@@ -88,9 +97,9 @@ const processInterviewTurn = async (topic, difficulty, duration, conversationHis
             }))
         ];
 
-        const completion = await groq.chat.completions.create({
+        const completion = await getGroqClient().chat.completions.create({
             messages: messages,
-            model: "llama-3.3-70b-versatile",
+            model: MODEL_NAME,
             temperature: 0.6 
             // DELIBERATELY OMITTING response_format HERE
         });
@@ -117,12 +126,12 @@ const evaluateFullSession = async (topic, difficulty, conversationHistory) => {
             }
         `;
 
-        const completion = await groq.chat.completions.create({
+        const completion = await getGroqClient().chat.completions.create({
             messages: [
                 { role: "user", content: systemPrompt },
                 { role: "user", content: `Here is the interview transcript to evaluate:\n\n${formattedHistory}` }
             ],
-            model: "llama-3.3-70b-versatile",
+            model: MODEL_NAME,
             temperature: 0.1,
             response_format: { type: "json_object" }
         });
